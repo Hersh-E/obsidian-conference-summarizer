@@ -1,99 +1,134 @@
-import {App, Editor, MarkdownView, Modal, Notice, Plugin} from 'obsidian';
-import {DEFAULT_SETTINGS, MyPluginSettings, SampleSettingTab} from "./settings";
+import { Notice, Plugin, TFile } from "obsidian";
+import {
+	DEFAULT_SETTINGS,
+	ConferenceSummarizerSettings,
+	ConferenceSummarizerSettingTab,
+} from "./settings";
+import { OllamaClient } from "./ollama";
+import { Summarizer, SummaryOptions } from "./summarizer";
+import { SummaryModal } from "./modal";
 
-// Remember to rename these classes and interfaces!
-
-export default class MyPlugin extends Plugin {
-	settings: MyPluginSettings;
+export default class ConferenceSummarizerPlugin extends Plugin {
+	settings: ConferenceSummarizerSettings;
+	ollamaClient: OllamaClient;
 
 	async onload() {
 		await this.loadSettings();
 
-		// This creates an icon in the left ribbon.
-		this.addRibbonIcon('dice', 'Sample', (evt: MouseEvent) => {
-			// Called when the user clicks the icon.
-			new Notice('This is a notice!');
-		});
+		// Initialize Ollama client
+		this.initializeOllamaClient();
 
-		// This adds a status bar item to the bottom of the app. Does not work on mobile apps.
-		const statusBarItemEl = this.addStatusBarItem();
-		statusBarItemEl.setText('Status bar text');
+		// Add ribbon icon
+		this.addRibbonIcon(
+			"brain",
+			"Generate AI Summary",
+			(evt: MouseEvent) => {
+				this.openSummaryModal();
+			},
+		);
 
-		// This adds a simple command that can be triggered anywhere
+		// Add command for command palette
 		this.addCommand({
-			id: 'open-modal-simple',
-			name: 'Open modal (simple)',
+			id: "open-summary-modal",
+			name: "Generate AI Summary",
 			callback: () => {
-				new SampleModal(this.app).open();
-			}
-		});
-		// This adds an editor command that can perform some operation on the current editor instance
-		this.addCommand({
-			id: 'replace-selected',
-			name: 'Replace selected content',
-			editorCallback: (editor: Editor, view: MarkdownView) => {
-				editor.replaceSelection('Sample editor command');
-			}
-		});
-		// This adds a complex command that can check whether the current state of the app allows execution of the command
-		this.addCommand({
-			id: 'open-modal-complex',
-			name: 'Open modal (complex)',
-			checkCallback: (checking: boolean) => {
-				// Conditions to check
-				const markdownView = this.app.workspace.getActiveViewOfType(MarkdownView);
-				if (markdownView) {
-					// If checking is true, we're simply "checking" if the command can be run.
-					// If checking is false, then we want to actually perform the operation.
-					if (!checking) {
-						new SampleModal(this.app).open();
-					}
-
-					// This command will only show up in Command Palette when the check function returns true
-					return true;
-				}
-				return false;
-			}
+				this.openSummaryModal();
+			},
 		});
 
-		// This adds a settings tab so the user can configure various aspects of the plugin
-		this.addSettingTab(new SampleSettingTab(this.app, this));
-
-		// If the plugin hooks up any global DOM events (on parts of the app that doesn't belong to this plugin)
-		// Using this function will automatically remove the event listener when this plugin is disabled.
-		this.registerDomEvent(document, 'click', (evt: MouseEvent) => {
-			new Notice("Click");
-		});
-
-		// When registering intervals, this function will automatically clear the interval when the plugin is disabled.
-		this.registerInterval(window.setInterval(() => console.log('setInterval'), 5 * 60 * 1000));
-
+		// Add settings tab
+		this.addSettingTab(new ConferenceSummarizerSettingTab(this.app, this));
 	}
 
 	onunload() {
+		// Cleanup if needed
+	}
+
+	initializeOllamaClient() {
+		this.ollamaClient = new OllamaClient(this.settings.ollamaUrl);
+	}
+
+	private openSummaryModal() {
+		new SummaryModal(this.app, this, async (options: SummaryOptions) => {
+			await this.runSummarization(options);
+		}).open();
+	}
+
+	private async runSummarization(options: SummaryOptions): Promise<void> {
+		console.log("=== Starting summarization ===");
+		console.log("Options:", options);
+		console.log("Settings:", this.settings);
+
+		// Validate Ollama connection first
+		console.log("Checking Ollama connection at:", this.settings.ollamaUrl);
+		const connected = await this.ollamaClient.checkConnection();
+		console.log("Connection result:", connected);
+
+		if (!connected) {
+			console.error("Ollama connection failed");
+			new Notice(
+				"Cannot connect to Ollama. Please check that Ollama is running and the URL in settings is correct.",
+				8000,
+			);
+			throw new Error("Ollama connection failed");
+		}
+
+		// Find the modal to update progress
+		let currentModal: SummaryModal | null = null;
+		const modals = document.querySelectorAll(
+			".conference-summarizer-modal",
+		);
+		if (modals.length > 0) {
+			// Get the modal component (a bit hacky, but works)
+			currentModal = (this.app as any).workspace.activeLeaf?.view?.modal;
+		}
+
+		const summarizer = new Summarizer(
+			this.app,
+			this.ollamaClient,
+			this.settings,
+			(current: number, total: number, fileName: string) => {
+				console.log(`Progress: ${current}/${total} - ${fileName}`);
+				// Update progress in the modal if it's still open
+				if (currentModal && currentModal instanceof SummaryModal) {
+					currentModal.showProgress(current, total, fileName);
+				}
+			},
+		);
+
+		try {
+			console.log("Calling summarizer.summarizeFolder...");
+			const outputPath = await summarizer.summarizeFolder(options);
+			console.log("Summarization complete! Output path:", outputPath);
+
+			new Notice(`Summary saved to ${outputPath}`);
+
+			// Open the summary file
+			console.log("Opening file...");
+			const file = this.app.vault.getAbstractFileByPath(outputPath);
+			console.log("File found:", file);
+			if (file instanceof TFile) {
+				const leaf = this.app.workspace.getLeaf(false);
+				await leaf.openFile(file);
+				console.log("File opened successfully");
+			}
+			console.log("=== Summarization complete ===");
+		} catch (error) {
+			console.error("=== Summarization failed ===");
+			console.error(error);
+			throw error; // Re-throw to be caught by modal
+		}
 	}
 
 	async loadSettings() {
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData() as Partial<MyPluginSettings>);
+		this.settings = Object.assign(
+			{},
+			DEFAULT_SETTINGS,
+			(await this.loadData()) as Partial<ConferenceSummarizerSettings>,
+		);
 	}
 
 	async saveSettings() {
 		await this.saveData(this.settings);
-	}
-}
-
-class SampleModal extends Modal {
-	constructor(app: App) {
-		super(app);
-	}
-
-	onOpen() {
-		let {contentEl} = this;
-		contentEl.setText('Woah!');
-	}
-
-	onClose() {
-		const {contentEl} = this;
-		contentEl.empty();
 	}
 }
